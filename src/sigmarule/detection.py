@@ -14,8 +14,11 @@ MODIFIERS = ("all", "contains", "endswith", "re", "startswith")
 MODES = ("contains", "endswith", "re", "startswith")
 STAGES = ("received", "parsed", "validated", "compiled", "matched")
 
-_FIELD = re.compile(r"[a-z_][a-z0-9_.]*\Z")
+# A field name is lower case and made only of letters, digits, underscores and
+# dots.  Selection names stay lower case identifiers as well.
+_FIELD = re.compile(r"[a-z0-9_.]+\Z")
 _SELECTION = re.compile(r"[a-z][a-z0-9_]*\Z")
+_TOKEN = re.compile(r"\s*(\(|\)|[A-Za-z_][A-Za-z0-9_]*|\d+)")
 
 
 def parse_field(text):
@@ -27,10 +30,14 @@ def parse_field(text):
     if not _FIELD.match(name):
         raise ValueError("bad field name: %r" % (parts[0],))
     modifiers = []
+    seen = set()
     for raw in parts[1:]:
         modifier = raw.strip()
-        if not modifier:
+        if modifier not in MODIFIERS:
             raise ValueError("unknown modifier: %r" % (modifier,))
+        if modifier in seen:
+            raise ValueError("duplicate modifier: %r" % (modifier,))
+        seen.add(modifier)
         modifiers.append(modifier)
     modes = [item for item in modifiers if item in MODES]
     if len(modes) > 1:
@@ -42,9 +49,13 @@ def normalize_value(value, modifiers):
     """Resolve a value list and its match mode."""
     if not isinstance(modifiers, (list, tuple)):
         raise ValueError("modifiers must be a sequence")
+    seen = set()
     for modifier in modifiers:
         if modifier not in MODIFIERS:
             raise ValueError("unknown modifier: %r" % (modifier,))
+        if modifier in seen:
+            raise ValueError("duplicate modifier: %r" % (modifier,))
+        seen.add(modifier)
     modes = [item for item in modifiers if item in MODES]
     if len(modes) > 1:
         raise ValueError("a field takes at most one match mode")
@@ -70,6 +81,23 @@ def normalize_value(value, modifiers):
     return {"values": values, "mode": mode, "all": "all" in modifiers}
 
 
+def _pattern_hit(haystack, pattern, mode):
+    if mode == "eq":
+        return haystack == pattern.lower()
+    if mode == "contains":
+        return pattern.lower() in haystack
+    if mode == "startswith":
+        return haystack.startswith(pattern.lower())
+    if mode == "endswith":
+        return haystack.endswith(pattern.lower())
+    if mode == "re":
+        try:
+            return re.compile(pattern, re.IGNORECASE).fullmatch(haystack) is not None
+        except re.error as error:
+            raise ValueError("invalid regular expression: %s" % error)
+    raise ValueError("unknown match mode: %r" % (mode,))
+
+
 def match_field(event, spec):
     """Return whether one event field satisfies a compiled matcher."""
     if not isinstance(event, dict) or not isinstance(spec, dict):
@@ -83,36 +111,37 @@ def match_field(event, spec):
         return False
     if not isinstance(haystack, str):
         raise ValueError("event values must be strings")
-    lowered = haystack
+    lowered = haystack.lower()
     hits = []
     for pattern in values:
         if not isinstance(pattern, str):
             raise ValueError("patterns must be strings")
-        probe = pattern.lower()
-        mode = spec.get("mode", "eq")
-        if mode == "eq":
-            hit = lowered == probe
-        elif mode == "contains":
-            hit = probe in lowered
-        elif mode == "startswith":
-            hit = lowered.startswith(probe)
-        elif mode == "endswith":
-            hit = lowered.endswith(probe)
-        elif mode == "re":
-            hit = re.search(pattern, haystack) is not None
-        else:
-            raise ValueError("unknown match mode: %r" % (mode,))
-        hits.append(hit)
+        hits.append(_pattern_hit(lowered, pattern, spec.get("mode", "eq")))
     if spec.get("all"):
-        return any(hits)
+        return all(hits)
     return any(hits)
+
+
+def _tokenize(text):
+    tokens = []
+    position = 0
+    length = len(text)
+    while position < length:
+        match = _TOKEN.match(text, position)
+        if not match:
+            if not text[position:].strip():
+                break
+            raise ValueError("unexpected character in condition: %r" % (text[position:],))
+        tokens.append(match.group(1))
+        position = match.end()
+    return tokens
 
 
 def parse_condition(text):
     """Parse a Sigma condition into an expression tree."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("condition must be a non-empty string")
-    tokens = re.findall(r"\(|\)|[A-Za-z_][A-Za-z0-9_]*|\d+", text)
+    tokens = _tokenize(text)
     position = [0]
 
     def peek():
@@ -146,8 +175,8 @@ def parse_condition(text):
             if take() != "of" or take() != "them":
                 raise ValueError("malformed N of them")
             if count < 1:
-                raise ValueError("the count must be positive")
-            return {"op": "of", "count": None}
+                raise ValueError("the count must be a positive integer")
+            return {"op": "of", "count": count}
         name = take()
         if not _SELECTION.match(name):
             raise ValueError("bad selection name: %r" % (name,))
@@ -196,10 +225,13 @@ def evaluate_condition(tree, selections):
     if op == "or":
         return any(evaluate_condition(item, selections) for item in tree.get("items", ()))
     if op == "of":
+        count = tree.get("count")
+        if count is None:
+            return all(bool(value) for value in selections.values())
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError("the count must be a positive integer")
         hits = sum(1 for value in selections.values() if value)
-        if tree.get("count") is None:
-            return all(selections.values())
-        return hits == tree["count"]
+        return hits >= count
     raise ValueError("unknown condition operation: %r" % (op,))
 
 
@@ -221,61 +253,88 @@ def _references(tree):
     raise ValueError("unknown condition operation: %r" % (op,))
 
 
-def compile_rule(rule):
-    """Compile a rule into its canonical form."""
+def _compile_selection(name, specs):
+    if not isinstance(name, str) or not _SELECTION.match(name):
+        raise ValueError("bad selection name: %r" % (name,))
+    if not isinstance(specs, (list, tuple)) or not specs:
+        raise ValueError("selection %s needs entries" % name)
+    compiled = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            raise ValueError("selection entries must be mappings")
+        field = parse_field(spec.get("field"))
+        resolved = normalize_value(spec.get("value"), field["modifiers"])
+        compiled.append(
+            {
+                "field": field["name"],
+                "mode": resolved["mode"],
+                "values": resolved["values"],
+                "all": resolved["all"],
+            }
+        )
+    return sorted(compiled, key=lambda item: item["field"])
+
+
+def _check_rule(rule):
+    """Validate the non-detection parts and return the detection mapping."""
     if not isinstance(rule, dict):
         raise ValueError("rule must be a mapping")
     title = rule.get("title")
     if not isinstance(title, str) or not title.strip() or len(title) > 200:
         raise ValueError("rule needs a title of at most 200 characters")
     logsource = rule.get("logsource")
-    if not isinstance(logsource, dict) or not logsource.get("product"):
+    if (
+        not isinstance(logsource, dict)
+        or not isinstance(logsource.get("product"), str)
+        or not logsource["product"].strip()
+    ):
         raise ValueError("rule needs a logsource product")
     detection = rule.get("detection")
     if not isinstance(detection, dict) or not detection:
         raise ValueError("rule needs at least one detection entry")
+    return detection
+
+
+def _validate_rule(rule):
+    detection = rule.get("detection") if isinstance(rule, dict) else None
+    if not isinstance(detection, dict) or not detection:
+        raise ValueError("rule needs at least one detection entry")
+    tree = parse_condition(rule.get("condition"))
+    for name in _references(tree):
+        if name not in detection:
+            raise ValueError("condition references an unknown selection: %r" % (name,))
+
+
+def compile_rule(rule):
+    """Compile a rule into its canonical form."""
+    detection = _check_rule(rule)
     tree = parse_condition(rule.get("condition"))
     selections = {}
     for name, specs in detection.items():
-        if not isinstance(name, str) or not _SELECTION.match(name):
-            raise ValueError("bad selection name: %r" % (name,))
-        if not isinstance(specs, (list, tuple)) or not specs:
-            raise ValueError("selection %s needs entries" % name)
-        compiled = []
-        for spec in specs:
-            if not isinstance(spec, dict):
-                raise ValueError("selection entries must be mappings")
-            field = parse_field(spec.get("field"))
-            resolved = normalize_value(spec.get("value"), field["modifiers"])
-            compiled.append(
-                {
-                    "field": field["name"],
-                    "mode": resolved["mode"],
-                    "values": resolved["values"],
-                    "all": resolved["all"],
-                }
-            )
-        selections[name] = sorted(compiled, key=lambda item: item["field"])
-    for name in sorted(selections):
-        if not name:
+        selections[name] = _compile_selection(name, specs)
+    for name in _references(tree):
+        if name not in selections:
             raise ValueError("condition references an unknown selection: %r" % (name,))
     return {
-        "title": title,
-        "logsource": {"product": logsource["product"]},
+        "title": rule["title"],
+        "logsource": {"product": rule["logsource"]["product"]},
         "selections": {name: selections[name] for name in sorted(selections)},
         "condition": tree,
     }
 
 
-def match_event(rule, event):
-    """Return whether one event matches the rule."""
-    compiled = compile_rule(rule)
+def _match_compiled(compiled, event):
     if not isinstance(event, dict):
         raise ValueError("event must be a mapping")
     outcomes = {}
     for name, specs in compiled["selections"].items():
-        outcomes[name] = all(spec["field"] in event for spec in specs)
+        outcomes[name] = all(match_field(event, spec) for spec in specs)
     return evaluate_condition(compiled["condition"], outcomes)
+
+
+def match_event(rule, event):
+    """Return whether one event matches the rule."""
+    return _match_compiled(compile_rule(rule), event)
 
 
 def open_rule(rule):
@@ -297,12 +356,9 @@ def advance_rule(session, stage, payload=None):
         raise ValueError("session must be a live rule")
     if not isinstance(stage, str) or stage not in STAGES:
         raise ValueError("unknown stage")
-    current = session["stage"]
-    current_index = STAGES.index(current)
+    current_index = STAGES.index(session["stage"])
     target_index = STAGES.index(stage)
-    if target_index <= current_index:
-        raise ValueError("rule stages only move forward")
-    if target_index < current_index + 1:
+    if target_index != current_index + 1:
         raise ValueError("rule stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
@@ -312,12 +368,7 @@ def advance_rule(session, stage, payload=None):
     elif stage == "validated":
         if payload is not None:
             raise ValueError("validation takes no payload")
-        detection = state["rule"].get("detection")
-        if not isinstance(detection, dict) or not detection:
-            raise ValueError("rule needs at least one detection entry")
-        for name in _references(state["tree"]):
-            if name not in detection:
-                raise ValueError("condition references an unknown selection: %r" % (name,))
+        _validate_rule(state["rule"])
     elif stage == "compiled":
         if payload is not None:
             raise ValueError("compilation takes no payload")
@@ -325,6 +376,9 @@ def advance_rule(session, stage, payload=None):
     else:
         if not isinstance(payload, dict):
             raise ValueError("matching needs an event")
-        state["match"] = match_event(state["rule"], payload)
+        compiled = state.get("compiled")
+        if not isinstance(compiled, dict):
+            compiled = compile_rule(state["rule"])
+        state["match"] = _match_compiled(compiled, payload)
     state["stage"] = stage
     return state
