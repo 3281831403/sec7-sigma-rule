@@ -19,7 +19,11 @@ _SELECTION = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 
 def parse_field(text):
-    """Parse a ``Name|modifier`` selection key."""
+    """Parse a ``Name|modifier`` selection key.
+
+    Names are lowercase and limited to letters, digits, underscores and dots.
+    Only the five known modifiers are accepted, and each may appear once.
+    """
     if not isinstance(text, str) or not text:
         raise ValueError("field must be a non-empty string")
     parts = text.split("|")
@@ -31,6 +35,10 @@ def parse_field(text):
         modifier = raw.strip()
         if not modifier:
             raise ValueError("unknown modifier: %r" % (modifier,))
+        if modifier not in MODIFIERS:
+            raise ValueError("unknown modifier: %r" % (modifier,))
+        if modifier in modifiers:
+            raise ValueError("duplicate modifier: %r" % (modifier,))
         modifiers.append(modifier)
     modes = [item for item in modifiers if item in MODES]
     if len(modes) > 1:
@@ -45,6 +53,9 @@ def normalize_value(value, modifiers):
     for modifier in modifiers:
         if modifier not in MODIFIERS:
             raise ValueError("unknown modifier: %r" % (modifier,))
+    for index, modifier in enumerate(modifiers):
+        if modifier in modifiers[index + 1:]:
+            raise ValueError("duplicate modifier: %r" % (modifier,))
     modes = [item for item in modifiers if item in MODES]
     if len(modes) > 1:
         raise ValueError("a field takes at most one match mode")
@@ -71,25 +82,31 @@ def normalize_value(value, modifiers):
 
 
 def match_field(event, spec):
-    """Return whether one event field satisfies a compiled matcher."""
+    """Return whether one event field satisfies a compiled matcher.
+
+    Matching is case-insensitive.  ``re`` patterns must cover the whole value.
+    With ``all`` every pattern must hit, otherwise any single one is enough.
+    """
     if not isinstance(event, dict) or not isinstance(spec, dict):
         raise ValueError("event and matcher must be mappings")
     name = spec.get("field")
     values = spec.get("values")
     if not isinstance(name, str) or not isinstance(values, (list, tuple)) or not values:
         raise ValueError("matcher needs a field and values")
-    haystack = event.get(name)
+    if name not in event:
+        return False
+    haystack = event[name]
     if haystack is None:
         return False
     if not isinstance(haystack, str):
         raise ValueError("event values must be strings")
-    lowered = haystack
+    lowered = haystack.lower()
     hits = []
+    mode = spec.get("mode", "eq")
     for pattern in values:
         if not isinstance(pattern, str):
             raise ValueError("patterns must be strings")
         probe = pattern.lower()
-        mode = spec.get("mode", "eq")
         if mode == "eq":
             hit = lowered == probe
         elif mode == "contains":
@@ -99,12 +116,12 @@ def match_field(event, spec):
         elif mode == "endswith":
             hit = lowered.endswith(probe)
         elif mode == "re":
-            hit = re.search(pattern, haystack) is not None
+            hit = re.fullmatch(pattern, haystack, re.IGNORECASE) is not None
         else:
             raise ValueError("unknown match mode: %r" % (mode,))
         hits.append(hit)
     if spec.get("all"):
-        return any(hits)
+        return all(hits)
     return any(hits)
 
 
@@ -147,7 +164,7 @@ def parse_condition(text):
                 raise ValueError("malformed N of them")
             if count < 1:
                 raise ValueError("the count must be positive")
-            return {"op": "of", "count": None}
+            return {"op": "of", "count": count}
         name = take()
         if not _SELECTION.match(name):
             raise ValueError("bad selection name: %r" % (name,))
@@ -199,7 +216,7 @@ def evaluate_condition(tree, selections):
         hits = sum(1 for value in selections.values() if value)
         if tree.get("count") is None:
             return all(selections.values())
-        return hits == tree["count"]
+        return hits >= tree["count"]
     raise ValueError("unknown condition operation: %r" % (op,))
 
 
@@ -256,8 +273,8 @@ def compile_rule(rule):
                 }
             )
         selections[name] = sorted(compiled, key=lambda item: item["field"])
-    for name in sorted(selections):
-        if not name:
+    for name in _references(tree):
+        if name not in selections:
             raise ValueError("condition references an unknown selection: %r" % (name,))
     return {
         "title": title,
@@ -274,7 +291,7 @@ def match_event(rule, event):
         raise ValueError("event must be a mapping")
     outcomes = {}
     for name, specs in compiled["selections"].items():
-        outcomes[name] = all(spec["field"] in event for spec in specs)
+        outcomes[name] = all(match_field(event, spec) for spec in specs)
     return evaluate_condition(compiled["condition"], outcomes)
 
 
@@ -300,9 +317,7 @@ def advance_rule(session, stage, payload=None):
     current = session["stage"]
     current_index = STAGES.index(current)
     target_index = STAGES.index(stage)
-    if target_index <= current_index:
-        raise ValueError("rule stages only move forward")
-    if target_index < current_index + 1:
+    if target_index != current_index + 1:
         raise ValueError("rule stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
